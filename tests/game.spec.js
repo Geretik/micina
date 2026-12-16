@@ -6,8 +6,10 @@ const button = (page, label) => page.locator(`#actions button[aria-label="${labe
 const storage = page => page.evaluate(() => ({ ...localStorage }));
 
 // Collect anything the page reports as broken. Every test must end with none.
-async function openGame(page) {
+// By default the player already has a nickname, so no dialog covers the end screen.
+async function openGame(page, { named = true } = {}) {
   const problems = [];
+  if (named) await page.addInitScript(() => localStorage.setItem('catName', 'Tester'));
   page.on('pageerror', e => problems.push('pageerror: ' + e.message));
   page.on('console', m => {
     if (m.type() === 'error') problems.push('console: ' + m.text());
@@ -30,7 +32,7 @@ async function flyUntilCrash(page) {
 test('nabídka se načte bez chyb', async ({ page }) => {
   const problems = await openGame(page);
   await expect.poll(() => visibleButtons(page)).toEqual(
-    expect.arrayContaining(['HRÁT', 'FREE MODE', 'Pravidla', 'Vypnout zvuk', 'Vypnout hudbu']),
+    expect.arrayContaining(['HRÁT', 'FREE MODE', 'Pravidla', 'Vypnout zvuk', 'Vypnout hudbu', 'Žebříček']),
   );
   expect(problems).toEqual([]);
 });
@@ -95,8 +97,8 @@ test('rekord se uloží v okamžiku pádu', async ({ page }) => {
 test('mezerník na tlačítku udělá to, co tlačítko říká', async ({ page }) => {
   await openGame(page);
   await flyUntilCrash(page);
-  await expect(button(page, 'Hlavní nabídka')).toBeVisible({ timeout: 10000 });
-  await button(page, 'Hlavní nabídka').focus();
+  await expect(button(page, 'Nabídka')).toBeVisible({ timeout: 10000 });
+  await button(page, 'Nabídka').focus();
   await page.keyboard.press('Space');
   // Back in the menu, not in a new flight.
   await expect(button(page, 'HRÁT')).toBeVisible();
@@ -142,4 +144,101 @@ test('po návratu z pauzy klávesnicí mezerník nepauzuje znovu', async ({ page
   await page.waitForTimeout(300);
   await expect(button(page, 'Pauza')).toBeVisible();
   await expect(button(page, 'Ukončit let')).toBeHidden();
+});
+
+test('první let nabídne přezdívku a skóre se zapíše do žebříčku', async ({ page, request }) => {
+  const problems = await openGame(page, { named: false });
+  await flyUntilCrash(page);
+  const score = Number((await page.locator('#live').textContent()).match(/Skóre (\d+)/)[1]);
+  // The dialog appears with the finished end screen.
+  await expect(page.locator('#nameBox')).toBeVisible({ timeout: 10000 });
+  // Letters that are game commands must reach the input, not the game.
+  await page.locator('#nameInput').pressSequentially('  Pf wasd  ');
+  await page.getByRole('button', { name: 'Uložit' }).click();
+  await expect(page.locator('#nameBox')).toBeHidden();
+  // The end screen replaces the leaderboard chip with the player's standing.
+  await expect(page.locator('#actions button[aria-label$=". místo"]')).toBeVisible();
+  const saved = await storage(page);
+  expect(saved.catName).toBe('Pf wasd');
+  const board = await (await request.get('/api/scores?player=' + saved.catPlayer)).json();
+  expect(board.me.score).toBe(score);
+  expect(board.top.find(row => row.me)).toMatchObject({ name: 'Pf wasd', score });
+  // Player identifiers never leave the server.
+  expect(JSON.stringify(board)).not.toContain(saved.catPlayer);
+  await page.locator('#actions button[aria-label$=". místo"]').click();
+  await expect(button(page, 'Změnit přezdívku')).toBeVisible();
+  await button(page, 'ZPĚT').click();
+  await expect(button(page, 'ZNOVU')).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
+test('odmítnutá přezdívka skóre neodešle a hra se neptá znovu', async ({ page, request }) => {
+  await openGame(page, { named: false });
+  await flyUntilCrash(page);
+  await expect(page.locator('#nameBox')).toBeVisible({ timeout: 10000 });
+  await page.getByRole('button', { name: 'Teď ne' }).click();
+  await expect(page.locator('#nameBox')).toBeHidden();
+  const { catPlayer } = await storage(page);
+  expect((await (await request.get('/api/scores?player=' + catPlayer)).json()).me).toBeNull();
+  await button(page, 'ZNOVU').click();
+  await expect(page.locator('#live')).toHaveText('Let začíná.');
+  await expect(page.locator('#live')).toHaveText(/^Konec letu/, { timeout: 90000 });
+  await expect(button(page, 'ZNOVU')).toBeVisible({ timeout: 10000 });
+  await expect(page.locator('#nameBox')).toBeHidden();
+});
+
+test('free mode žádný let na serveru neotevře', async ({ page }) => {
+  await openGame(page);
+  const calls = [];
+  page.on('request', r => {
+    if (r.url().includes('/api/')) calls.push(r.url());
+  });
+  await button(page, 'FREE MODE').click();
+  await expect(button(page, 'Pauza')).toBeVisible();
+  await page.waitForTimeout(500);
+  expect(calls).toEqual([]);
+});
+
+test.describe('API žebříčku', () => {
+  const player = () => crypto.randomUUID();
+  const token = async request => (await (await request.post('/api/run', { data: {} })).json()).token;
+  const submit = (request, data) => request.post('/api/scores', { data });
+
+  test('přijme uvěřitelný let a nechá hráči jeho nejlepší výsledek', async ({ request }) => {
+    const id = player();
+    const first = await submit(request, { token: await token(request), player: id, name: 'Kočka', score: 40, age: 2 });
+    expect(first.status()).toBe(200);
+    expect((await first.json()).me.score).toBe(40);
+    const worse = await submit(request, { token: await token(request), player: id, name: 'Kočka 2', score: 10, age: 1 });
+    const board = await worse.json();
+    expect(board.me.score).toBe(40);
+    expect(board.top.find(row => row.me).name).toBe('Kočka 2');
+  });
+
+  test('odmítne skóre, které se za danou dobu nedá nahrát', async ({ request }) => {
+    const response = await submit(request, { token: await token(request), player: player(), name: 'Podvodník', score: 5000, age: 2 });
+    expect(response.status()).toBe(400);
+    expect((await response.json()).error).toBe('score');
+  });
+
+  test('odmítne let delší, než kolik času opravdu uplynulo', async ({ request }) => {
+    const response = await submit(request, { token: await token(request), player: player(), name: 'Podvodník', score: 100, age: 600 });
+    expect(response.status()).toBe(400);
+    expect((await response.json()).error).toBe('age');
+  });
+
+  test('odmítne podvržený token, špatné jméno i špatný identifikátor', async ({ request }) => {
+    const good = await token(request);
+    const forged = good.slice(0, -2) + (good.endsWith('AA') ? 'BB' : 'AA');
+    expect((await submit(request, { token: forged, player: player(), name: 'Kočka', score: 1, age: 1 })).status()).toBe(400);
+    expect((await submit(request, { token: good, player: player(), name: ' a ', score: 1, age: 1 })).status()).toBe(400);
+    expect((await submit(request, { token: good, player: 'nikdo', name: 'Kočka', score: 1, age: 1 })).status()).toBe(400);
+  });
+
+  test('přejmenování bez letu nikoho do žebříčku nepřidá', async ({ request }) => {
+    const id = player();
+    const response = await submit(request, { player: id, name: 'Duch' });
+    expect(response.status()).toBe(200);
+    expect((await response.json()).me).toBeNull();
+  });
 });

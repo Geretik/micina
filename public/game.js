@@ -176,9 +176,83 @@ function bank(){
  readResults();
  record=score>best;best=max(score,best);total+=score;
  try{localStorage.spaceCatBest=best;localStorage.catTotal=total}catch{}
+ if(runToken&&score>0){
+  pendingRun={token:runToken,score,age:Math.round(age*100)/100,fish:n,near,peak,cleared};
+  runToken=null;
+  sendRun()
+ }
  announce('Konec letu. Skóre '+score+(record?', nový rekord.':'.'))
 }
 window.addEventListener('storage',()=>{if(mode!=='dying'&&mode!=='over'){readResults();refresh()}});
+// Online leaderboard. Every call fails quietly: the game is complete without a server.
+const online=location.protocol!=='file:';
+let player='',nick='',runToken=null,runSerial=0,pendingRun=null,board=null,boardState='idle',myRank=0,nameAsked=false;
+try{player=localStorage.catPlayer||'';nick=localStorage.catName||''}catch{}
+if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(player)){
+ // The identifier only tells the server which row is this player's own.
+ player=crypto.randomUUID?crypto.randomUUID():
+  '10000000-1000-4000-8000-100000000000'.replace(/[018]/g,d=>(d^crypto.getRandomValues(new Uint8Array(1))[0]&15>>d/4).toString(16));
+ try{localStorage.catPlayer=player}catch{}
+}
+function call(path,body){
+ const options=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),keepalive:true}:undefined;
+ return fetch('api/'+path,options).then(r=>r.ok?r.json():Promise.reject(new Error(r.status)))
+}
+// The server notes when a scored flight begins and later checks the result against that time.
+function openRun(){
+ const serial=++runSerial;
+ runToken=null;
+ if(!online||freeMode)return;
+ call('run',{}).then(d=>{if(serial===runSerial)runToken=d.token}).catch(()=>{})
+}
+function showBoard(data){
+ board=data;boardState='ready';myRank=data.me?data.me.rank:0;refresh()
+}
+function sendRun(){
+ if(!pendingRun||!nick)return;
+ const run=pendingRun;
+ pendingRun=null;
+ call('scores',{...run,player,name:nick}).then(showBoard).catch(()=>{})
+}
+function loadBoard(){
+ if(!online){boardState='offline';return}
+ boardState=board?'ready':'loading';
+ call('scores?player='+player).then(showBoard).catch(()=>{boardState=board?'ready':'offline';refresh()})
+}
+function openBoard(){
+ back=mode;loadBoard();change('board')
+}
+// The nickname is typed into a real input laid over the canvas.
+const nameBox=$('#nameBox'),nameInput=$('#nameInput');
+const cleanName=v=>Array.from(v.replace(/[\u0000-\u001f\u007f]/g,'').replace(/\s+/g,' ').trim()).slice(0,16).join('').trim();
+function askName(){
+ if(!nameBox||!online)return;
+ nameInput.value=nick;nameBox.hidden=false;
+ nameInput.focus();nameInput.select()
+}
+function closeName(){
+ nameBox.hidden=true;refresh()
+}
+if(nameBox){
+ nameBox.querySelector('form').addEventListener('submit',e=>{
+  e.preventDefault();
+  const name=cleanName(nameInput.value);
+  if(Array.from(name).length<2){nameInput.focus();return}
+  nick=name;
+  try{localStorage.catName=name}catch{}
+  closeName();
+  // Send the flight that was waiting for a name, or just rename the existing row.
+  if(pendingRun)sendRun();
+  else call('scores',{player,name}).then(showBoard).catch(()=>{})
+ });
+ $('#nameSkip').addEventListener('click',closeName);
+ // Keys typed into the dialog never reach the game.
+ nameBox.addEventListener('keydown',e=>{
+  e.stopPropagation();
+  if(e.key==='Escape')closeName()
+ });
+ nameBox.addEventListener('keyup',e=>e.stopPropagation())
+}
 const catPhoto=photo('catPhoto'),hiddenCatPhoto=photo('hiddenCatPhoto');
 const endPhoto=photo('endPhoto');
 const END_FADE=3.2,MAX_STEPS=48;
@@ -844,6 +918,8 @@ function start(style=false){
  if(firstLaunch&&!fullScreen())switchScreen(true);
  firstLaunch=false;
  reset(style);sound();change('play');tone(350,.25,860);
+ openRun();
+ announce(freeMode?'Volný let začíná.':'Let začíná.');
  fetchTune('trackKitty');
  warm(catPhoto,hiddenCatPhoto,endPhoto,...cosmicArt)
 }
@@ -855,7 +931,8 @@ function finish(msg){
  if(finalized)return;
  finalized=true;reason=msg;
  bank();
- change('over')
+ change('over');
+ if(pendingRun&&!nick&&!nameAsked){nameAsked=true;askName()}
 }
 function flash(msg,d=1.7){alert=msg;alertEnd=age+d}
 function pop(x,y,msg,col=gold){fx.push({x,y,msg,col,b:age})}
@@ -2282,6 +2359,8 @@ function menu(){
  flightModes(x,rowY,width);
  menuControls(wide);
  musicChip(W<565?77:99,40,W<565?126:166,true);
+ if(W<565)chip('board',202,40,108,'Žebříček',openBoard);
+ else chip('board',260,40,140,'Žebříček',openBoard)
 }
 function panel(w,h=616){
  let x=W/2,y=H/2-h/2+27;
@@ -2403,6 +2482,27 @@ function help(){
  }
  action(x,y+551,'ZPĚT',closePage)
 }
+function leaderboard(){
+ const x=W/2,w=min(W-28,620),y=panel(w);
+ text('ŽEBŘÍČEK',x,y+40,30,gold,w-36);
+ const rows=board?board.top:[];
+ if(!board)text(boardState==='loading'?'Načítám…':'Žebříček je dostupný jen v online verzi.',x,y+250,19,'#c4c0ef',w-40);
+ else if(!rows.length)text('Zatím tu nikdo není. Buďte první!',x,y+250,19,'#c4c0ef',w-40);
+ rows.forEach((row,i)=>{
+  const v=y+88+i*36;
+  if(row.me)rect(x-w/2+15,v-16,w-30,32,12,'#3a2f7a','#ffd765',1.5);
+  else if(i%2===0)rect(x-w/2+15,v-16,w-30,32,12,'#28244f');
+  text((i+1)+'.',x-w*.41,v,18,i<3?gold:'#bdb9ec',w*.1);
+  text(row.name,x-w*.13,v,18,white,w*.42);
+  text(row.score,x+w*.21,v,19,gold,w*.2);
+  text(num(row.age)+' s',x+w*.385,v,15,'#a4f6ff',w*.15)
+ });
+ // A player outside the top rows still sees where they stand.
+ if(board&&board.me&&!rows.some(row=>row.me))text('Vaše místo: '+board.me.rank+'.   •   '+board.me.score,x,y+446,17,gold,w-40);
+ else if(board&&!board.me)text(nick?'Odehrajte let a objevíte se tu.':'Po prvním letu se můžete zapsat.',x,y+446,16,'#bdb9ec',w-40);
+ chip('rename',x,y+484,230,nick?'Změnit přezdívku':'Zadat přezdívku',askName,false,online);
+ action(x,y+551,'ZPĚT',closePage)
+}
 // Play time is slowing throughout the fade.
 function fade(start,end){
  const p=clamp((death-start)/(end-start),0,1);
@@ -2478,9 +2578,10 @@ function endScene(){
   }
  if(g.globalAlpha>0){
   action(x,playY,'ZNOVU',()=>start(),ready);
-  const bw=min(span-12,348);
-  chip('home',x-bw/4,linksY,bw/2-5,'Hlavní nabídka',()=>change('menu'),false,ready);
-  chip('details',x+bw/4,linksY,bw/2-5,'Podrobnosti',()=>{breakdown=true;change('over')},false,ready)
+  const bw=min(span-12,468),cw=bw/3-6;
+  chip('home',x-bw/3,linksY,cw,'Nabídka',()=>change('menu'),false,ready);
+  chip('details',x,linksY,cw,'Podrobnosti',()=>{breakdown=true;change('over')},false,ready);
+  chip('board',x+bw/3,linksY,cw,myRank?myRank+'. místo':'Žebříček',openBoard,false,ready)
  }
  g.restore()
 }
@@ -2683,6 +2784,8 @@ function size(){
 window.onresize=size;
 window.onkeydown=e=>{
  let b=e.code;
+ // Typing a nickname is not a game command.
+ if(e.target&&e.target.tagName==='INPUT')return;
  if((b==='ShiftLeft'||b==='ShiftRight'||e.key==='Shift')&&mode==='play'){
   if(!e.repeat&&!e.ctrlKey&&!e.metaKey&&!e.altKey)slowTime();
   return
@@ -2695,12 +2798,12 @@ window.onkeydown=e=>{
   if((b==='Enter'||b==='Space')&&document.activeElement.tagName==='BUTTON')return;
   e.preventDefault();if(e.repeat)return;
   if(b==='Space'&&mode==='play')cloak();
-  else if(b==='Escape'&&mode==='help')closePage();
+  else if(b==='Escape'&&(mode==='help'||mode==='board'))closePage();
   else if(b==='Escape'&&mode==='over')change('menu');
   else if(mode==='pause'&&['Enter','Space','KeyP','Escape'].includes(b))pause();
   else if(mode==='play'&&(b==='KeyP'||b==='Escape'))pause();
   else if((mode==='menu'||mode==='over')&&(b==='Space'||b==='Enter'))start(mode==='over'&&freeMode?'free':false);
-  else if(mode==='help'&&b==='Enter'&&buttons.go&&!buttons.go.hidden)buttons.go.click();
+  else if((mode==='help'||mode==='board')&&b==='Enter'&&buttons.go&&!buttons.go.hidden)buttons.go.click();
   return
  }
  if(/^(Arrow(Up|Down|Left|Right)|Key[WASD])$/.test(b)){
@@ -2753,6 +2856,7 @@ function render(){
   if(mode==='pause')rect(0,0,W,H,0,'#0904229c');
   if(mode==='menu')menu();
   else if(mode==='help')help();
+  else if(mode==='board')leaderboard();
   else if(mode==='over')results();
   else if(mode==='pause')paused();
   if(ending){

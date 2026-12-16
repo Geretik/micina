@@ -5,10 +5,13 @@
   "description": "Smetanová dráha aneb Micina má trable",
   "scripts": {
     "start": "node tests/server.js",
-    "check": "node --check game.js",
+    "check": "node --check public/game.js && node --check api/run.js && node --check api/scores.js",
     "test": "npm run check && playwright test"
   },
   "devDependencies": {
     "@playwright/test": "^1.50.0"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.2"
   }
 }
