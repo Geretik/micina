@@ -1,0 +1,29 @@
+version: 2
+updates:
+  # Knihovny z package.json
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Prague
+    groups:
+      # Drobné aktualizace v jednom PR, major verze zvlášť
+      npm-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Akce použité ve workflow
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Prague
+    groups:
+      github-actions:
+        patterns:
+          - "*"
